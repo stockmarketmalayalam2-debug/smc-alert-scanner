@@ -13,8 +13,9 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 STATE_FILE = "sent_alerts_v8.json"
+IST = timezone(timedelta(hours=5, minutes=30))
 
-# 24/7 Markets (Forex, Gold, Indices, BTC)
+# 24/7 Markets (20 pairs: Forex, Gold, Indices, BTC)
 GLOBAL_WATCHLIST = [
     ("EURUSD=X", "EURUSD"),
     ("GBPUSD=X", "GBPUSD"),
@@ -40,16 +41,16 @@ GLOBAL_WATCHLIST = [
 
 # Indian NSE F&O (Scanned only 9:30 AM - 11:00 AM IST, Mon-Fri)
 NSE_WATCHLIST = [
-    ("RELIANCE.NS", "RELIANCE"),
-    ("HDFCBANK.NS", "HDFCBANK"),
-    ("ICICIBANK.NS", "ICICIBANK"),
-    ("INFY.NS",     "INFY"),
-    ("TCS.NS",      "TCS"),
-    ("SBIN.NS",     "SBIN"),
+    ("RELIANCE.NS",   "RELIANCE"),
+    ("HDFCBANK.NS",   "HDFCBANK"),
+    ("ICICIBANK.NS",  "ICICIBANK"),
+    ("INFY.NS",       "INFY"),
+    ("TCS.NS",        "TCS"),
+    ("SBIN.NS",       "SBIN"),
     ("TATAMOTORS.NS", "TATAMOTORS"),
 ]
 
-# Scoring Thresholds (matching v8.3 Pine Script)
+# Scoring Thresholds (v8.3 Engine)
 A_MIN = 6
 A_PLUS_MIN = 8
 SW_LEN = 4
@@ -62,12 +63,37 @@ DR_LOOKBACK = 40
 # 2. HELPERS
 # ============================================================================
 def is_nse_window():
-    ist = timezone(timedelta(hours=5, minutes=30))
-    now = datetime.now(ist)
+    now = datetime.now(IST)
     if now.weekday() >= 5:  # Sat/Sun
         return False
     mins = now.hour * 60 + now.minute
     return (9 * 60 + 30) <= mins <= (11 * 60)
+
+def is_killzone(label):
+    """London (12:30-15:30 IST) & NY (18:30-21:30 IST) Killzones, or NSE window."""
+    now = datetime.now(IST)
+    mins = now.hour * 60 + now.minute
+    if label in [x[1] for x in NSE_WATCHLIST]:
+        return (9 * 60 + 30) <= mins <= (11 * 60)
+    london_kz = (12 * 60 + 30) <= mins <= (15 * 60 + 30)
+    ny_kz = (18 * 60 + 30) <= mins <= (21 * 60 + 30)
+    return london_kz or ny_kz
+
+def fmt_price(val, label):
+    if label in ("XAUUSD", "SP500", "US30", "BTCUSD"):
+        return f"{val:.2f}"
+    if "JPY" in label:
+        return f"{val:.3f}"
+    return f"{val:.5f}"
+
+def to_ist_str(ts):
+    try:
+        dt = pd.Timestamp(ts)
+        if dt.tzinfo is None:
+            dt = dt.tz_localize("UTC")
+        return dt.tz_convert(IST).strftime("%d %b %H:%M IST")
+    except Exception:
+        return datetime.now(IST).strftime("%d %b %H:%M IST")
 
 def send_telegram(text):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -123,20 +149,23 @@ def fetch_tf(ticker, interval, period):
 # 3. SMC v8.3 CORE ENGINE (MANDATORY SWEEP + BOS + DISP/FVG)
 # ============================================================================
 def analyze_tf(df, sw_len=SW_LEN):
-    """Returns (bias, dr_eq, latest_zone_dict_or_None)."""
+    """Returns (bias, dr_eq, last_atr, dr_high, dr_low, latest_zone_dict_or_None)."""
     if df is None or len(df) < max(sw_len * 2 + 5, 25):
-        return 0, None, None
+        return 0, None, None, None, None, None
 
     highs = df["High"].values
     lows = df["Low"].values
     opens = df["Open"].values
     closes = df["Close"].values
     times = df.index
-    atr = calc_atr(df, 14).values
+    atr_arr = calc_atr(df, 14).values
 
     n = len(df)
     dr_lb = min(DR_LOOKBACK, n)
-    dr_eq = float((np.max(highs[-dr_lb:]) + np.min(lows[-dr_lb:])) * 0.5)
+    dr_high = float(np.max(highs[-dr_lb:]))
+    dr_low = float(np.min(lows[-dr_lb:]))
+    dr_eq = float((dr_high + dr_low) * 0.5)
+    last_atr = float(atr_arr[-1]) if not np.isnan(atr_arr[-1]) else 0.0
 
     ph_lvl = None
     pl_lvl = None
@@ -152,7 +181,6 @@ def analyze_tf(df, sw_len=SW_LEN):
     latest_zone = None
 
     for i in range(n):
-        # Confirmed pivot checks (looking back sw_len)
         if i >= sw_len * 2:
             p_idx = i - sw_len
             win_h = highs[p_idx - sw_len : p_idx + sw_len + 1]
@@ -166,9 +194,8 @@ def analyze_tf(df, sw_len=SW_LEN):
                 pl_brk = False
                 pl_sw = False
 
-        atr_v = atr[i] if not np.isnan(atr[i]) else None
+        atr_v = atr_arr[i] if not np.isnan(atr_arr[i]) else None
 
-        # FVG detection
         if i >= 2 and atr_v is not None and atr_v > 0:
             if lows[i] > highs[i - 2] and (lows[i] - highs[i - 2]) >= FVG_MIN_ATR * atr_v:
                 last_bull_fvg = i
@@ -223,9 +250,11 @@ def analyze_tf(df, sw_len=SW_LEN):
                 "top": float(highs[o_bar]),
                 "bot": float(lows[o_bar]),
                 "time": str(times[o_bar]),
+                "bos_time": times[i],
                 "disp_ok": disp_ok,
                 "sw_ok": sw_ok,
                 "bos_bar_age": (n - 1) - i,
+                "trigger": "SSL+BOS",
             }
             last_bull_sw = None
 
@@ -258,13 +287,15 @@ def analyze_tf(df, sw_len=SW_LEN):
                 "top": float(highs[o_bar]),
                 "bot": float(lows[o_bar]),
                 "time": str(times[o_bar]),
+                "bos_time": times[i],
                 "disp_ok": disp_ok,
                 "sw_ok": sw_ok,
                 "bos_bar_age": (n - 1) - i,
+                "trigger": "BSL+BOS",
             }
             last_bear_sw = None
 
-    return bias, dr_eq, latest_zone
+    return bias, dr_eq, last_atr, dr_high, dr_low, latest_zone
 
 def htf_sync(tf_name, direction, b1d, b4h, b1h):
     if tf_name in ("1D", "4H"):
@@ -283,21 +314,23 @@ def scan_symbol(yf_ticker, label, state):
     if df_1h is None or df_15 is None or df_5 is None:
         return
 
-    # Resample 1H -> 4H for cleaner yfinance 4H data
     df_4h = df_1h.resample("4h").agg({
         "Open": "first", "High": "max", "Low": "min", "Close": "last"
     }).dropna()
 
-    b1d, _, _     = analyze_tf(df_1d)
-    b4h, _, _     = analyze_tf(df_4h)
-    b1h, eq1h, z1h = analyze_tf(df_1h)
-    b15, _, z15   = analyze_tf(df_15)
-    b5,  _, z5    = analyze_tf(df_5)
+    b1d, _, _, _, _, _            = analyze_tf(df_1d)
+    b4h, _, _, _, _, _            = analyze_tf(df_4h)
+    b1h, eq1h, atr1h, dh1h, dl1h, z1h = analyze_tf(df_1h)
+    b15, _, atr15, dh15, dl15, z15    = analyze_tf(df_15)
+    b5,  _, atr5, dh5, dl5, z5        = analyze_tf(df_5)
 
-    curr_price = float(df_5["Close"].iloc[-1])
+    kz_ok = is_killzone(label)
 
-    # Check 1H, 15m, and 5m zones formed recently (last 6 bars on that TF)
-    for tf_name, z in [("1H", z1h), ("15m", z15), ("5m", z5)]:
+    for tf_name, z, atr_v, dr_h, dr_l in [
+        ("1H", z1h, atr1h, dh1h, dl1h),
+        ("15m", z15, atr15, dh15, dl15),
+        ("5m", z5, atr5, dh5, dl5),
+    ]:
         if not z or z["bos_bar_age"] > 6:
             continue
 
@@ -309,34 +342,63 @@ def scan_symbol(yf_ticker, label, state):
         sync_ok = htf_sync(tf_name, z["dir"], b1d, b4h, b1h)
         pd_ok = (eq1h is not None) and ((z["dir"] == 1 and mid < eq1h) or (z["dir"] == -1 and mid > eq1h))
 
+        # 10-point scoring (v8.3 criteria + KZ bonus)
         score = (
             (2 if z["disp_ok"] else 0)
             + (2 if z["sw_ok"] else 0)
             + (2 if sync_ok else 0)
             + (2 if pd_ok else 0)
+            + (2 if kz_ok else 0)
         )
 
         if score < A_MIN:
             continue
 
-        grade = "A+" if score >= A_PLUS_MIN else "A"
-        side = "DEMAND (LONG)" if z["dir"] == 1 else "SUPPLY (SHORT)"
         key = f"{label}_{tf_name}_{z['dir']}_{z['time']}"
-
         if state.get(key):
             continue
         state[key] = True
 
+        # Entry, SL, TP, R:R calculation
+        buffer = (atr_v * 0.25) if (atr_v and atr_v > 0) else (z["top"] - z["bot"]) * 0.2
+        if z["dir"] == 1:
+            side = "LONG"
+            sl = z["bot"] - buffer
+            risk = max(mid - sl, 1e-8)
+            tp = dr_h if (dr_h is not None and dr_h > mid + risk * 1.5) else (mid + risk * 3.0)
+            rr = (tp - mid) / risk
+            pd_label = "Discount"
+        else:
+            side = "SHORT"
+            sl = z["top"] + buffer
+            risk = max(sl - mid, 1e-8)
+            tp = dr_l if (dr_l is not None and dr_l < mid - risk * 1.5) else (mid - risk * 3.0)
+            rr = (mid - tp) / risk
+            pd_label = "Premium"
+
+        if score >= A_PLUS_MIN:
+            header = f"🔥🔥 <b>{score}/10 (8+ HIGH CONVICTION)</b>"
+        else:
+            header = f"🔥 <b>{score}/10 (6+ A+ SETUP)</b>"
+
         bias_str = lambda b: "BULL" if b == 1 else "BEAR" if b == -1 else "NEUT"
+        bar_time_ist = to_ist_str(z["bos_time"])
+
         msg = (
-            f"🚨 <b>SMC v8.3 {grade} ({score}/10)</b>\n"
-            f"<b>{label}</b> | <b>{tf_name} {side}</b>\n"
-            f"Zone: <code>{z['bot']:.5f} – {z['top']:.5f}</code>\n"
-            f"Price: <code>{curr_price:.5f}</code>\n"
-            f"Sweep: ✅ | Disp+FVG: {'✅' if z['disp_ok'] else '❌'} | "
-            f"HTF Sync: {'✅' if sync_ok else '❌'} | "
-            f"{'DISC' if z['dir']==1 else 'PREM'}: {'✅' if pd_ok else '❌'}\n"
-            f"Bias: 1D {bias_str(b1d)} | 4H {bias_str(b4h)} | 1H {bias_str(b1h)}"
+            f"{header}\n"
+            f"<b>{label} {tf_name} — {side}</b>\n"
+            f"<i>SWEEP + BOS CONFIRMED</i>\n\n"
+            f"Zone: <code>{fmt_price(z['bot'], label)} – {fmt_price(z['top'], label)}</code>\n"
+            f"50% EQ Entry: <code>{fmt_price(mid, label)}</code>\n"
+            f"SL: <code>{fmt_price(sl, label)}</code> | TP: <code>{fmt_price(tp, label)}</code> (<b>{rr:.1f}R</b>)\n"
+            f"Trigger: <b>{z['trigger']}</b>\n"
+            f"Checks: {'✅' if sync_ok else '❌'} HTF Sync | "
+            f"{'✅' if z['disp_ok'] else '❌'} Disp+FVG | "
+            f"{'✅' if pd_ok else '❌'} {pd_label} | "
+            f"{'✅' if kz_ok else '❌'} KZ/Session\n"
+            f"Bias: 1D {bias_str(b1d)} | 4H {bias_str(b4h)} | 1H {bias_str(b1h)}\n"
+            f"Bar Time: {bar_time_ist}\n\n"
+            f"<i>Note: Verify live chart structure & price before entry.</i>"
         )
         send_telegram(msg)
 
