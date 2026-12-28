@@ -50,7 +50,7 @@ NSE_WATCHLIST = [
     ("TATAMOTORS.NS", "TATAMOTORS"),
 ]
 
-# Scoring Thresholds (v8.3 Engine)
+# Scoring Thresholds (Balanced v8.3 Engine)
 A_MIN = 6
 A_PLUS_MIN = 8
 SW_LEN = 4
@@ -146,7 +146,7 @@ def fetch_tf(ticker, interval, period):
         return None
 
 # ============================================================================
-# 3. SMC v8.3 CORE ENGINE (MANDATORY SWEEP + BOS + DISP/FVG)
+# 3. SMC v8.3 CORE ENGINE (UNMITIGATED + MANDATORY SWEEP + BOS + DISP/FVG)
 # ============================================================================
 def analyze_tf(df, sw_len=SW_LEN):
     """Returns (bias, dr_eq, last_atr, dr_high, dr_low, latest_zone_dict_or_None)."""
@@ -249,6 +249,7 @@ def analyze_tf(df, sw_len=SW_LEN):
                 "dir": 1,
                 "top": float(highs[o_bar]),
                 "bot": float(lows[o_bar]),
+                "bos_idx": i,
                 "time": str(times[o_bar]),
                 "bos_time": times[i],
                 "disp_ok": disp_ok,
@@ -286,6 +287,7 @@ def analyze_tf(df, sw_len=SW_LEN):
                 "dir": -1,
                 "top": float(highs[o_bar]),
                 "bot": float(lows[o_bar]),
+                "bos_idx": i,
                 "time": str(times[o_bar]),
                 "bos_time": times[i],
                 "disp_ok": disp_ok,
@@ -294,6 +296,23 @@ def analyze_tf(df, sw_len=SW_LEN):
                 "trigger": "BSL+BOS",
             }
             last_bear_sw = None
+
+    # Check if latest_zone is still UNMITIGATED after BOS bar
+    if latest_zone is not None:
+        unmitigated = True
+        start_check = latest_zone["bos_idx"] + 1
+        for k in range(start_check, n):
+            if latest_zone["dir"] == 1:
+                # Demand mitigated if price drops into or below zone top
+                if lows[k] <= latest_zone["top"]:
+                    unmitigated = False
+                    break
+            else:
+                # Supply mitigated if price rises into or above zone bottom
+                if highs[k] >= latest_zone["bot"]:
+                    unmitigated = False
+                    break
+        latest_zone["unmitigated"] = unmitigated
 
     return bias, dr_eq, last_atr, dr_high, dr_low, latest_zone
 
@@ -318,8 +337,8 @@ def scan_symbol(yf_ticker, label, state):
         "Open": "first", "High": "max", "Low": "min", "Close": "last"
     }).dropna()
 
-    b1d, _, _, _, _, _            = analyze_tf(df_1d)
-    b4h, _, _, _, _, _            = analyze_tf(df_4h)
+    b1d, _, _, _, _, _                = analyze_tf(df_1d)
+    b4h, _, _, _, _, _                = analyze_tf(df_4h)
     b1h, eq1h, atr1h, dh1h, dl1h, z1h = analyze_tf(df_1h)
     b15, _, atr15, dh15, dl15, z15    = analyze_tf(df_15)
     b5,  _, atr5, dh5, dl5, z5        = analyze_tf(df_5)
@@ -334,12 +353,19 @@ def scan_symbol(yf_ticker, label, state):
         if not z or z["bos_bar_age"] > 6:
             continue
 
-        # MANDATORY LIQUIDITY SWEEP GATE
+        # MANDATORY GATES: Liquidity Sweep + Unmitigated Zone
         if not z["sw_ok"]:
+            continue
+        if not z.get("unmitigated", False):
             continue
 
         mid = (z["top"] + z["bot"]) * 0.5
         sync_ok = htf_sync(tf_name, z["dir"], b1d, b4h, b1h)
+
+        # MANDATORY HTF SYNC GATE
+        if not sync_ok:
+            continue
+
         pd_ok = (eq1h is not None) and ((z["dir"] == 1 and mid < eq1h) or (z["dir"] == -1 and mid > eq1h))
 
         # 10-point scoring (v8.3 criteria + KZ bonus)
@@ -389,6 +415,7 @@ def scan_symbol(yf_ticker, label, state):
             f"<b>{label} {tf_name} — {side}</b>\n"
             f"<i>SWEEP + BOS CONFIRMED</i>\n\n"
             f"Zone: <code>{fmt_price(z['bot'], label)} – {fmt_price(z['top'], label)}</code>\n"
+            f"Status: <b>UNMITIGATED ✅</b>\n"
             f"50% EQ Entry: <code>{fmt_price(mid, label)}</code>\n"
             f"SL: <code>{fmt_price(sl, label)}</code> | TP: <code>{fmt_price(tp, label)}</code> (<b>{rr:.1f}R</b>)\n"
             f"Trigger: <b>{z['trigger']}</b>\n"
