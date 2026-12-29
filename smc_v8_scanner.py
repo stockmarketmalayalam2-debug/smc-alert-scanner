@@ -15,6 +15,11 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 STATE_FILE = "sent_alerts_v8.json"
 IST = timezone(timedelta(hours=5, minutes=30))
 
+# "TWO_STAGE" = send UNMITIGATED setup + MITIGATED entry alert (Recommended)
+# "MITIGATED_ONLY" = track zones silently, alert only when mitigated
+ALERT_MODE = "TWO_STAGE"
+MAX_TRACKED_AGE_BARS = 120  # Drop stale zones after this many bars on their TF
+
 # 24/7 Markets (20 pairs: Forex, Gold, Indices, BTC)
 GLOBAL_WATCHLIST = [
     ("EURUSD=X", "EURUSD"),
@@ -50,6 +55,8 @@ NSE_WATCHLIST = [
     ("TATAMOTORS.NS", "TATAMOTORS"),
 ]
 
+NSE_LABELS = {x[1] for x in NSE_WATCHLIST}
+
 # Scoring Thresholds (Balanced v8.3 Engine)
 A_MIN = 6
 A_PLUS_MIN = 8
@@ -64,7 +71,7 @@ DR_LOOKBACK = 40
 # ============================================================================
 def is_nse_window():
     now = datetime.now(IST)
-    if now.weekday() >= 5:  # Sat/Sun
+    if now.weekday() >= 5:
         return False
     mins = now.hour * 60 + now.minute
     return (9 * 60 + 30) <= mins <= (11 * 60)
@@ -73,7 +80,7 @@ def is_killzone(label):
     """London (12:30-15:30 IST) & NY (18:30-21:30 IST) Killzones, or NSE window."""
     now = datetime.now(IST)
     mins = now.hour * 60 + now.minute
-    if label in [x[1] for x in NSE_WATCHLIST]:
+    if label in NSE_LABELS:
         return (9 * 60 + 30) <= mins <= (11 * 60)
     london_kz = (12 * 60 + 30) <= mins <= (15 * 60 + 30)
     ny_kz = (18 * 60 + 30) <= mins <= (21 * 60 + 30)
@@ -111,15 +118,20 @@ def load_state():
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r") as f:
-                return json.load(f)
+                data = json.load(f)
+            # Backward-compatible migration from flat dict to {sent, zones}
+            if isinstance(data, dict) and "zones" in data and "sent" in data:
+                return data
+            if isinstance(data, dict):
+                return {"sent": data, "zones": {}}
         except Exception:
-            return {}
-    return {}
+            pass
+    return {"sent": {}, "zones": {}}
 
 def save_state(state):
     try:
         with open(STATE_FILE, "w") as f:
-            json.dump(state, f)
+            json.dump(state, f, indent=2)
     except Exception as e:
         print("State save error:", e)
 
@@ -303,12 +315,10 @@ def analyze_tf(df, sw_len=SW_LEN):
         start_check = latest_zone["bos_idx"] + 1
         for k in range(start_check, n):
             if latest_zone["dir"] == 1:
-                # Demand mitigated if price drops into or below zone top
                 if lows[k] <= latest_zone["top"]:
                     unmitigated = False
                     break
             else:
-                # Supply mitigated if price rises into or above zone bottom
                 if highs[k] >= latest_zone["bot"]:
                     unmitigated = False
                     break
@@ -324,6 +334,78 @@ def htf_sync(tf_name, direction, b1d, b4h, b1h):
     else:
         return direction == b4h and direction == b1h
 
+# ============================================================================
+# 4. MITIGATION TRACKING (STEP 2: WICK TAP / ENTRY ALERT)
+# ============================================================================
+def check_mitigations(label, tf_name, df, state):
+    """Checks tracked UNMITIGATED zones against the latest candle wick for mitigation."""
+    if df is None or df.empty:
+        return
+
+    zones = state.setdefault("zones", {})
+    latest_high = float(df["High"].iloc[-1])
+    latest_low = float(df["Low"].iloc[-1])
+    bar_time_ist = to_ist_str(df.index[-1])
+
+    to_delete = []
+    for zid, z in zones.items():
+        if z.get("label") != label or z.get("tf") != tf_name:
+            continue
+
+        z["bars_tracked"] = z.get("bars_tracked", 0) + 1
+        if z["bars_tracked"] > MAX_TRACKED_AGE_BARS:
+            to_delete.append(zid)
+            continue
+
+        if z.get("alerted_mitigated"):
+            to_delete.append(zid)
+            continue
+
+        side = z["side"]
+        bot = z["bot"]
+        top = z["top"]
+        sl = z["sl"]
+
+        # Invalidate if SL is breached before mitigation
+        if side == "SHORT" and latest_high >= sl:
+            to_delete.append(zid)
+            continue
+        if side == "LONG" and latest_low <= sl:
+            to_delete.append(zid)
+            continue
+
+        # Check wick tap into the zone
+        mitigated_now = False
+        tap_price = None
+        if side == "SHORT" and latest_high >= bot:
+            mitigated_now = True
+            tap_price = latest_high
+        elif side == "LONG" and latest_low <= top:
+            mitigated_now = True
+            tap_price = latest_low
+
+        if mitigated_now:
+            z["mitigated"] = True
+            z["alerted_mitigated"] = True
+
+            msg = (
+                f"⚡ <b>ZONE MITIGATED — ENTRY IN PLAY</b>\n"
+                f"<b>{label} {tf_name} — {side}</b> ({z['score']}/10)\n\n"
+                f"Zone: <code>{fmt_price(bot, label)} – {fmt_price(top, label)}</code>\n"
+                f"Status: <b>MITIGATED 🎯</b> (Tap: <code>{fmt_price(tap_price, label)}</code>)\n"
+                f"50% EQ Entry: <code>{fmt_price(z['mid'], label)}</code>\n"
+                f"SL: <code>{fmt_price(sl, label)}</code> | TP: <code>{fmt_price(z['tp'], label)}</code> (<b>{z['rr']:.1f}R</b>)\n"
+                f"Checks: {z['checks_str']}\n"
+                f"Bias: {z['bias_str']}\n"
+                f"Tap Time: {bar_time_ist}\n\n"
+                f"<i>Action: Verify LTF confirmation (e.g., 1m/5m CHoCH) &amp; spread.</i>"
+            )
+            send_telegram(msg)
+            to_delete.append(zid)
+
+    for zid in to_delete:
+        zones.pop(zid, None)
+
 def scan_symbol(yf_ticker, label, state):
     df_1d = fetch_tf(yf_ticker, "1d", "1y")
     df_1h = fetch_tf(yf_ticker, "1h", "60d")
@@ -337,6 +419,11 @@ def scan_symbol(yf_ticker, label, state):
         "Open": "first", "High": "max", "Low": "min", "Close": "last"
     }).dropna()
 
+    # First check if any previously tracked UNMITIGATED zones just got mitigated
+    check_mitigations(label, "1H", df_1h, state)
+    check_mitigations(label, "15m", df_15, state)
+    check_mitigations(label, "5m", df_5, state)
+
     b1d, _, _, _, _, _                = analyze_tf(df_1d)
     b4h, _, _, _, _, _                = analyze_tf(df_4h)
     b1h, eq1h, atr1h, dh1h, dl1h, z1h = analyze_tf(df_1h)
@@ -344,6 +431,8 @@ def scan_symbol(yf_ticker, label, state):
     b5,  _, atr5, dh5, dl5, z5        = analyze_tf(df_5)
 
     kz_ok = is_killzone(label)
+    sent_map = state.setdefault("sent", {})
+    zones_map = state.setdefault("zones", {})
 
     for tf_name, z, atr_v, dr_h, dr_l in [
         ("1H", z1h, atr1h, dh1h, dl1h),
@@ -368,7 +457,6 @@ def scan_symbol(yf_ticker, label, state):
 
         pd_ok = (eq1h is not None) and ((z["dir"] == 1 and mid < eq1h) or (z["dir"] == -1 and mid > eq1h))
 
-        # 10-point scoring (v8.3 criteria + KZ bonus)
         score = (
             (2 if z["disp_ok"] else 0)
             + (2 if z["sw_ok"] else 0)
@@ -381,11 +469,10 @@ def scan_symbol(yf_ticker, label, state):
             continue
 
         key = f"{label}_{tf_name}_{z['dir']}_{z['time']}"
-        if state.get(key):
+        if sent_map.get(key):
             continue
-        state[key] = True
+        sent_map[key] = True
 
-        # Entry, SL, TP, R:R calculation
         buffer = (atr_v * 0.25) if (atr_v and atr_v > 0) else (z["top"] - z["bot"]) * 0.2
         if z["dir"] == 1:
             side = "LONG"
@@ -402,32 +489,56 @@ def scan_symbol(yf_ticker, label, state):
             rr = (mid - tp) / risk
             pd_label = "Premium"
 
-        if score >= A_PLUS_MIN:
-            header = f"🔥🔥 <b>{score}/10 (8+ HIGH CONVICTION)</b>"
-        else:
-            header = f"🔥 <b>{score}/10 (6+ A+ SETUP)</b>"
-
-        bias_str = lambda b: "BULL" if b == 1 else "BEAR" if b == -1 else "NEUT"
-        bar_time_ist = to_ist_str(z["bos_time"])
-
-        msg = (
-            f"{header}\n"
-            f"<b>{label} {tf_name} — {side}</b>\n"
-            f"<i>SWEEP + BOS CONFIRMED</i>\n\n"
-            f"Zone: <code>{fmt_price(z['bot'], label)} – {fmt_price(z['top'], label)}</code>\n"
-            f"Status: <b>UNMITIGATED ✅</b>\n"
-            f"50% EQ Entry: <code>{fmt_price(mid, label)}</code>\n"
-            f"SL: <code>{fmt_price(sl, label)}</code> | TP: <code>{fmt_price(tp, label)}</code> (<b>{rr:.1f}R</b>)\n"
-            f"Trigger: <b>{z['trigger']}</b>\n"
-            f"Checks: {'✅' if sync_ok else '❌'} HTF Sync | "
+        bias_str_fn = lambda b: "BULL" if b == 1 else "BEAR" if b == -1 else "NEUT"
+        checks_str = (
+            f"{'✅' if sync_ok else '❌'} HTF Sync | "
             f"{'✅' if z['disp_ok'] else '❌'} Disp+FVG | "
             f"{'✅' if pd_ok else '❌'} {pd_label} | "
-            f"{'✅' if kz_ok else '❌'} KZ/Session\n"
-            f"Bias: 1D {bias_str(b1d)} | 4H {bias_str(b4h)} | 1H {bias_str(b1h)}\n"
-            f"Bar Time: {bar_time_ist}\n\n"
-            f"<i>Note: Verify live chart structure & price before entry.</i>"
+            f"{'✅' if kz_ok else '❌'} KZ/Session"
         )
-        send_telegram(msg)
+        bias_str = f"1D {bias_str_fn(b1d)} | 4H {bias_str_fn(b4h)} | 1H {bias_str_fn(b1h)}"
+
+        # Persist zone so future scans can alert when price taps/mitigates it
+        zones_map[key] = {
+            "label": label,
+            "tf": tf_name,
+            "side": side,
+            "bot": float(z["bot"]),
+            "top": float(z["top"]),
+            "mid": float(mid),
+            "sl": float(sl),
+            "tp": float(tp),
+            "rr": float(rr),
+            "score": int(score),
+            "checks_str": checks_str,
+            "bias_str": bias_str,
+            "mitigated": False,
+            "alerted_mitigated": False,
+            "bars_tracked": 0,
+        }
+
+        if ALERT_MODE == "TWO_STAGE":
+            header = (
+                f"🔥🔥 <b>{score}/10 (8+ HIGH CONVICTION)</b>"
+                if score >= A_PLUS_MIN
+                else f"🔥 <b>{score}/10 (6+ A+ SETUP)</b>"
+            )
+            bar_time_ist = to_ist_str(z["bos_time"])
+            msg = (
+                f"{header}\n"
+                f"<b>{label} {tf_name} — {side}</b>\n"
+                f"<i>SWEEP + BOS CONFIRMED</i>\n\n"
+                f"Zone: <code>{fmt_price(z['bot'], label)} – {fmt_price(z['top'], label)}</code>\n"
+                f"Status: <b>UNMITIGATED ✅</b>\n"
+                f"50% EQ Entry: <code>{fmt_price(mid, label)}</code>\n"
+                f"SL: <code>{fmt_price(sl, label)}</code> | TP: <code>{fmt_price(tp, label)}</code> (<b>{rr:.1f}R</b>)\n"
+                f"Trigger: <b>{z['trigger']}</b>\n"
+                f"Checks: {checks_str}\n"
+                f"Bias: {bias_str}\n"
+                f"Bar Time: {bar_time_ist}\n\n"
+                f"<i>Note: Verify live chart structure &amp; price before entry.</i>"
+            )
+            send_telegram(msg)
 
 def main():
     state = load_state()
