@@ -11,10 +11,11 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 STATE_FILE = "active_zones.json"
 MIN_SCORE = 8                  # Only 8+ and 10 setups
-ALERT_MODE = "TWO_STAGE"       # "TWO_STAGE" (going to mitigation + mitigated) or "MITIGATED_ONLY"
+ALERT_MODE = "TWO_STAGE"       # "TWO_STAGE" or "MITIGATED_ONLY"
 APPROACH_BUFFER_PCT = 0.0015   # ~0.15% buffer before zone edge
-MAX_TRACKED_AGE_BARS = 120     # Expire old unmitigated zones after 120 bars
-DEFAULT_TIMEFRAME = "15m"
+MAX_TRACKED_AGE_BARS = 120
+DEFAULT_TIMEFRAME = "5m"       # Matches yfinance interval="5m"
+REQUIRE_HTF_ALIGNMENT = True   # Blocks counter-trend alerts vs 1D/4H/1H
 
 GLOBAL_SYMBOLS = [
     "EURUSD=X", "GBPUSD=X", "USDJPY=X", "USDCHF=X", "AUDUSD=X",
@@ -81,39 +82,90 @@ def qualifies_score(score: int) -> bool:
     return int(score) >= MIN_SCORE
 
 
+def fmt_price(symbol: str, value: float) -> str:
+    s = symbol.upper()
+    if "JPY" in s:
+        return f"{value:.3f}"
+    if "=X" in s:
+        return f"{value:.5f}"
+    return f"{value:.2f}"
+
+
+def _bias_from_df(df, lookback: int = 20) -> str:
+    if df is None or len(df) < lookback + 2:
+        return "NEUTRAL"
+    if hasattr(df.columns, "levels"):
+        df = df.columns.get_level_values(0) and df
+    closes = df["Close"].values.astype(float)
+    sma = sum(closes[-lookback:]) / lookback
+    if closes[-1] > sma * 1.0005:
+        return "BULL"
+    if closes[-1] < sma * 0.9995:
+        return "BEAR"
+    return "NEUTRAL"
+
+
+def get_htf_bias(symbol: str) -> dict:
+    biases = {"1D": "NEUTRAL", "4H": "NEUTRAL", "1H": "NEUTRAL"}
+    try:
+        d1 = yf.download(symbol, period="3mo", interval="1d", progress=False, auto_adjust=False)
+        if d1 is not None and not d1.empty:
+            if hasattr(d1.columns, "levels"):
+                d1.columns = d1.columns.get_level_values(0)
+            biases["1D"] = _bias_from_df(d1, 20)
+
+        h1 = yf.download(symbol, period="1mo", interval="1h", progress=False, auto_adjust=False)
+        if h1 is not None and not h1.empty:
+            if hasattr(h1.columns, "levels"):
+                h1.columns = h1.columns.get_level_values(0)
+            biases["1H"] = _bias_from_df(h1, 24)
+            h4 = h1.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+            biases["4H"] = _bias_from_df(h4, 15)
+    except Exception as e:
+        print(f"[WARN] HTF bias failed for {symbol}: {e}")
+    return biases
+
+
+def is_htf_aligned(direction: str, htf: dict) -> bool:
+    if not REQUIRE_HTF_ALIGNMENT:
+        return True
+    vals = [htf.get("1D"), htf.get("4H"), htf.get("1H")]
+    if direction == "LONG":
+        return not all(v == "BEAR" for v in vals)
+    if direction == "SHORT":
+        return not all(v == "BULL" for v in vals)
+    return True
+
+
 def format_zone_type(zone: dict) -> str:
     kind = str(zone.get("zone_type", "D/S")).upper()
-    if "OB" in kind:
-        return "OB zone"
-    if kind in {"DEMAND", "SUPPLY", "D/S"}:
-        return "D/S zone"
-    return f"{kind} zone"
+    return "OB zone" if "OB" in kind else "D/S zone"
 
 
 def format_new_zone_alert(zone: dict) -> str:
+    sym = zone["symbol"]
     score = int(zone.get("score", 8))
     header = "🔥🔥🔥 10/10 (MAX CONVICTION)" if score >= 10 else f"🔥🔥 {score}/10 (8+ HIGH CONVICTION)"
     tf = zone.get("timeframe", DEFAULT_TIMEFRAME)
     direction = zone.get("direction", "LONG")
-    z_low = float(zone["low"])
-    z_high = float(zone["high"])
+    z_low, z_high = float(zone["low"]), float(zone["high"])
     eq = float(zone.get("eq", (z_low + z_high) / 2))
     sl = float(zone.get("sl", z_low))
     tp = float(zone.get("tp", z_high))
-    rr = zone.get("rr", "—")
+    rr = zone.get("rr", "3.0R")
     trigger = zone.get("trigger", "SWEEP+BOS")
-    checks = zone.get("checks", "✅ HTF Sync | ✅ Disp+FVG | ✅ Discount | ✅ KZ/Session")
+    checks = zone.get("checks", "")
     bias = zone.get("bias", "1D — | 4H — | 1H —")
     bar_time = zone.get("bar_time", "")
 
     return (
         f"{header}\n"
-        f"{zone['symbol']} {tf} — {direction}\n"
+        f"{sym} {tf} — {direction}\n"
         f"SWEEP + BOS CONFIRMED\n\n"
-        f"Zone: {z_low:.2f} – {z_high:.2f}\n"
+        f"Zone: {fmt_price(sym, z_low)} – {fmt_price(sym, z_high)}\n"
         f"Status: UNMITIGATED ✅\n"
-        f"50% EQ Entry: {eq:.2f}\n"
-        f"SL: {sl:.2f} | TP: {tp:.2f} ({rr})\n"
+        f"50% EQ Entry: {fmt_price(sym, eq)}\n"
+        f"SL: {fmt_price(sym, sl)} | TP: {fmt_price(sym, tp)} ({rr})\n"
         f"Trigger: {trigger}\n"
         f"Checks: {checks}\n"
         f"Bias: {bias}\n"
@@ -123,29 +175,25 @@ def format_new_zone_alert(zone: dict) -> str:
 
 
 def format_going_to_mitigation_alert(zone: dict, cur_price: float) -> str:
+    sym = zone["symbol"]
     score = int(zone.get("score", 8))
     tf = zone.get("timeframe", DEFAULT_TIMEFRAME)
     zone_label = format_zone_type(zone)
-    z_low = float(zone["low"])
-    z_high = float(zone["high"])
+    z_low, z_high = float(zone["low"]), float(zone["high"])
     eq = float(zone.get("eq", (z_low + z_high) / 2))
 
     return (
         f"🟡 GOING TO MITIGATION ({score}/10)\n"
-        f"{zone['symbol']} {tf} — {zone['direction']}\n"
+        f"{sym} {tf} — {zone['direction']}\n"
         f"Price is going to mitigate the {tf} {zone_label}.\n\n"
-        f"Zone: {z_low:.2f} – {z_high:.2f}\n"
-        f"Current Price: {cur_price:.2f}\n"
-        f"50% EQ Entry: {eq:.2f}\n"
+        f"Zone: {fmt_price(sym, z_low)} – {fmt_price(sym, z_high)}\n"
+        f"Current Price: {fmt_price(sym, cur_price)}\n"
+        f"50% EQ Entry: {fmt_price(sym, eq)}\n"
         f"Wait for tap & 1m CHoCH confirmation."
     )
 
 
-def detect_new_zones(symbol: str, df) -> list[dict]:
-    """
-    Detects unmitigated SMC zones (sweep + BOS/displacement + OB/FVG)
-    and scores them out of 10. Returns only MIN_SCORE (8+) and 10 setups.
-    """
+def detect_new_zones(symbol: str, df, htf: dict) -> list[dict]:
     if df is None or len(df) < 30:
         return []
 
@@ -171,6 +219,7 @@ def detect_new_zones(symbol: str, df) -> list[dict]:
     except Exception:
         pass
 
+    bias_str = f"1D {htf['1D']} | 4H {htf['4H']} | 1H {htf['1H']}"
     zones = []
     ts_id = str(df.index[i])
 
@@ -179,47 +228,30 @@ def detect_new_zones(symbol: str, df) -> list[dict]:
     bear_fvg = highs[i] < lows[i - 2]
     bear_bos = closes[i] < min(lows[i - 5 : i])
 
-    if swept_high or (bear_bos and bear_fvg):
-        score = 6
-        if swept_high:
-            score += 2
-        if bear_bos:
-            score += 1
-        if bear_fvg:
-            score += 1
-        if vol_spike and score < 10:
+    if (swept_high or (bear_bos and bear_fvg)) and is_htf_aligned("SHORT", htf):
+        score = 6 + (2 if swept_high else 0) + (1 if bear_bos else 0) + (1 if bear_fvg else 0)
+        if vol_spike:
             score = min(10, score + 1)
-
         if qualifies_score(score):
             z_low = float(min(opens[i - 1], closes[i - 1], highs[i]))
             z_high = float(max(highs[i - 1], lows[i - 2]))
             eq = (z_low + z_high) / 2
             risk = max(z_high - eq, z_high * 0.001)
-            sl = z_high + risk * 0.25
-            tp = eq - risk * 3.0
-            trigger = "BSL+BOS" if swept_high else "BOS+FVG"
-            zone_type = "OB" if swept_high else "D/S"
-            checks = (
-                f"{'✅' if swept_high else '❌'} HTF Sync | "
-                f"{'✅' if bear_fvg else '❌'} Disp+FVG | "
-                f"{'✅' if bear_bos else '❌'} BOS | "
-                f"{'✅' if vol_spike else '❌'} Vol"
-            )
             zones.append({
                 "id": f"{symbol}_BEAR_{ts_id}",
                 "symbol": symbol,
                 "timeframe": DEFAULT_TIMEFRAME,
-                "zone_type": zone_type,
+                "zone_type": "OB" if swept_high else "D/S",
                 "direction": "SHORT",
                 "low": round(z_low, 6),
                 "high": round(z_high, 6),
                 "eq": round(eq, 6),
-                "sl": round(sl, 6),
-                "tp": round(tp, 6),
+                "sl": round(z_high + risk * 0.25, 6),
+                "tp": round(eq - risk * 3.0, 6),
                 "rr": "3.0R",
-                "trigger": trigger,
-                "checks": checks,
-                "bias": "1D BEAR | 4H BEAR | 1H BEAR",
+                "trigger": "BSL+BOS" if swept_high else "BOS+FVG",
+                "checks": f"{'✅' if swept_high else '❌'} Sweep | {'✅' if bear_fvg else '❌'} Disp+FVG | {'✅' if bear_bos else '❌'} BOS | {'✅' if vol_spike else '❌'} Vol",
+                "bias": bias_str,
                 "bar_time": bar_ist,
                 "score": score,
                 "age_bars": 0,
@@ -235,47 +267,30 @@ def detect_new_zones(symbol: str, df) -> list[dict]:
     bull_fvg = lows[i] > highs[i - 2]
     bull_bos = closes[i] > max(highs[i - 5 : i])
 
-    if swept_low or (bull_bos and bull_fvg):
-        score = 6
-        if swept_low:
-            score += 2
-        if bull_bos:
-            score += 1
-        if bull_fvg:
-            score += 1
-        if vol_spike and score < 10:
+    if (swept_low or (bull_bos and bull_fvg)) and is_htf_aligned("LONG", htf):
+        score = 6 + (2 if swept_low else 0) + (1 if bull_bos else 0) + (1 if bull_fvg else 0)
+        if vol_spike:
             score = min(10, score + 1)
-
         if qualifies_score(score):
             z_low = float(min(lows[i - 1], highs[i - 2]))
             z_high = float(max(opens[i - 1], closes[i - 1], lows[i]))
             eq = (z_low + z_high) / 2
             risk = max(eq - z_low, z_high * 0.001)
-            sl = z_low - risk * 0.25
-            tp = eq + risk * 3.0
-            trigger = "SSL+BOS" if swept_low else "BOS+FVG"
-            zone_type = "OB" if swept_low else "D/S"
-            checks = (
-                f"{'✅' if swept_low else '❌'} HTF Sync | "
-                f"{'✅' if bull_fvg else '❌'} Disp+FVG | "
-                f"{'✅' if bull_bos else '❌'} BOS | "
-                f"{'✅' if vol_spike else '❌'} Vol"
-            )
             zones.append({
                 "id": f"{symbol}_BULL_{ts_id}",
                 "symbol": symbol,
                 "timeframe": DEFAULT_TIMEFRAME,
-                "zone_type": zone_type,
+                "zone_type": "OB" if swept_low else "D/S",
                 "direction": "LONG",
                 "low": round(z_low, 6),
                 "high": round(z_high, 6),
                 "eq": round(eq, 6),
-                "sl": round(sl, 6),
-                "tp": round(tp, 6),
+                "sl": round(z_low - risk * 0.25, 6),
+                "tp": round(eq + risk * 3.0, 6),
                 "rr": "3.0R",
-                "trigger": trigger,
-                "checks": checks,
-                "bias": "1D BULL | 4H BULL | 1H BULL",
+                "trigger": "SSL+BOS" if swept_low else "BOS+FVG",
+                "checks": f"{'✅' if swept_low else '❌'} Sweep | {'✅' if bull_fvg else '❌'} Disp+FVG | {'✅' if bull_bos else '❌'} BOS | {'✅' if vol_spike else '❌'} Vol",
+                "bias": bias_str,
                 "bar_time": bar_ist,
                 "score": score,
                 "age_bars": 0,
@@ -290,8 +305,7 @@ def detect_new_zones(symbol: str, df) -> list[dict]:
 
 
 def check_mitigations(state: dict, market_data: dict) -> tuple[int, int]:
-    approaching_hits = 0
-    mitigation_hits = 0
+    approaching_hits = mitigation_hits = 0
     kept_zones = []
 
     for zone in state.get("zones", []):
@@ -303,7 +317,8 @@ def check_mitigations(state: dict, market_data: dict) -> tuple[int, int]:
         if zone["age_bars"] > MAX_TRACKED_AGE_BARS:
             continue
 
-        df = market_data.get(zone["symbol"])
+        sym = zone["symbol"]
+        df = market_data.get(sym)
         if df is None or len(df) == 0:
             kept_zones.append(zone)
             continue
@@ -321,8 +336,9 @@ def check_mitigations(state: dict, market_data: dict) -> tuple[int, int]:
             zone_label = format_zone_type(zone)
             msg = (
                 f"🔴 MITIGATED ({score}/10)\n"
-                f"{zone['symbol']} {tf} — {zone['direction']}\n"
-                f"Mitigated the {tf} {zone_label} ({z_low:.2f} – {z_high:.2f}) at {cur_close:.2f}."
+                f"{sym} {tf} — {zone['direction']}\n"
+                f"Mitigated the {tf} {zone_label} "
+                f"({fmt_price(sym, z_low)} – {fmt_price(sym, z_high)}) at {fmt_price(sym, cur_close)}."
             )
             if send_telegram(msg):
                 zone["created_alerted"] = True
@@ -364,7 +380,8 @@ def main() -> None:
                 df.columns = df.columns.get_level_values(0)
             market_data[sym] = df
 
-            for z in detect_new_zones(sym, df):
+            htf = get_htf_bias(sym)
+            for z in detect_new_zones(sym, df, htf):
                 if z["id"] not in existing_ids:
                     if not z.get("created_alerted") and send_telegram(format_new_zone_alert(z)):
                         z["created_alerted"] = True
