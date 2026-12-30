@@ -17,15 +17,18 @@ MAX_TRACKED_AGE_BARS = 120
 DEFAULT_TIMEFRAME = "5m"       # Matches yfinance interval="5m"
 REQUIRE_HTF_ALIGNMENT = True   # Blocks counter-trend alerts vs 1H/4H
 
+# 20 Global Pairs / Instruments
 GLOBAL_SYMBOLS = [
     "EURUSD=X", "GBPUSD=X", "USDJPY=X", "USDCHF=X", "AUDUSD=X",
     "NZDUSD=X", "USDCAD=X", "EURGBP=X", "EURJPY=X", "GBPJPY=X",
-    "GC=F", "^GSPC", "^DJI", "BTC-USD"
+    "AUDJPY=X", "CADJPY=X", "CHFJPY=X", "EURAUD=X", "EURCHF=X",
+    "GBPCHF=X", "AUDCHF=X", "XAUUSD=X", "^GSPC", "^DJI",
 ]
 
+# NSE F&O / Stocks (Mon-Fri 09:30 - 11:00 IST)
 NSE_SYMBOLS = [
     "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS",
-    "INFY.NS", "SBIN.NS", "BHARTIARTL.NS"
+    "INFY.NS", "SBIN.NS", "BHARTIARTL.NS",
 ]
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -220,7 +223,7 @@ def detect_new_zones(symbol: str, df, htf: dict) -> list[dict]:
     zones = []
     ts_id = str(df.index[i])
 
-    # Bearish setup — requires Sweep + BOS + 1H/4H alignment
+    # Bearish setup — requires Sweep + BOS + HTF alignment
     swept_high = highs[i - 1] > prev_high and closes[i - 1] < prev_high
     bear_fvg = highs[i] < lows[i - 2]
     bear_bos = closes[i] < min(lows[i - 5 : i])
@@ -258,7 +261,7 @@ def detect_new_zones(symbol: str, df, htf: dict) -> list[dict]:
                 "created_at": datetime.now(timezone.utc).isoformat(),
             })
 
-    # Bullish setup — requires Sweep + BOS + 1H/4H alignment
+    # Bullish setup — requires Sweep + BOS + HTF alignment
     swept_low = lows[i - 1] < prev_low and closes[i - 1] > prev_low
     bull_fvg = lows[i] > highs[i - 2]
     bull_bos = closes[i] > max(highs[i - 5 : i])
@@ -361,24 +364,30 @@ def check_mitigations(state: dict, market_data: dict) -> tuple[int, int]:
 
 def main() -> None:
     symbols = list(GLOBAL_SYMBOLS)
-    if in_nse_window():
+    nse_active = in_nse_window()
+    if nse_active:
         symbols.extend(NSE_SYMBOLS)
-        print("[INFO] Inside NSE window (9:30–11:00 AM IST): scanning Global + NSE.")
+        print(f"[INFO] NSE window ACTIVE (09:30-11:00 IST): scanning {len(GLOBAL_SYMBOLS)} global + {len(NSE_SYMBOLS)} NSE.")
     else:
-        print("[INFO] Outside NSE window: scanning Global symbols only.")
+        print(f"[INFO] Outside NSE window: scanning {len(GLOBAL_SYMBOLS)} global pairs only.")
 
     state = load_state()
     existing_ids = {z["id"] for z in state.get("zones", [])}
     market_data = {}
+    scanned_ok = 0
 
-    for sym in symbols:
+    for idx, sym in enumerate(symbols, start=1):
         try:
             df = yf.download(sym, period="5d", interval="5m", progress=False, auto_adjust=False)
             if df is None or df.empty:
+                print(f"[SCAN] {idx}/{len(symbols)} {sym} -> NO DATA")
                 continue
             if hasattr(df.columns, "levels"):
                 df.columns = df.columns.get_level_values(0)
             market_data[sym] = df
+            scanned_ok += 1
+            last_close = float(df["Close"].iloc[-1])
+            print(f"[SCAN] {idx}/{len(symbols)} {sym} -> OK (close={fmt_price(sym, last_close)})")
 
             htf = get_htf_bias(sym)
             for z in detect_new_zones(sym, df, htf):
@@ -390,13 +399,14 @@ def main() -> None:
                     existing_ids.add(z["id"])
                     print(f"[NEW ZONE] {z['symbol']} {z['direction']} score={z['score']}")
         except Exception as e:
-            print(f"[WARN] Failed {sym}: {e}")
+            print(f"[SCAN] {idx}/{len(symbols)} {sym} -> ERR ({e})")
 
     approaching_hits, mitigation_hits = check_mitigations(state, market_data)
     save_state(state)
 
     print(
-        f"[DONE] tracked_8_plus_zones={len(state['zones'])} "
+        f"[DONE] scanned={scanned_ok}/{len(symbols)} nse_active={nse_active} "
+        f"tracked_8_plus_zones={len(state['zones'])} "
         f"approaching_hits={approaching_hits} mitigation_hits={mitigation_hits}"
     )
 
