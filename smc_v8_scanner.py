@@ -22,7 +22,7 @@ REQUIRE_PD_FILTER = True       # Demand in Discount (<50%), Supply in Premium (>
 PD_LOOKBACK = 50               # Bars used to calculate swing Premium/Discount midpoint
 REQUIRE_FVG_FOR_DS = True      # Mandatory Fair Value Gap for D/S zones
 MAX_OPPOSING_WICK_RATIO = 0.25 # Displacement candle opposing wick <= 25% of total range
-REQUIRE_FOREX_SESSION = True   # Only alert 5m/15m Forex during London or NY IST sessions
+REQUIRE_FOREX_SESSION = False  # False = Include Asian, London, and NY (all sessions)
 
 # Lookback periods required by yfinance for each native interval
 TF_PERIOD_MAP = {
@@ -321,7 +321,7 @@ def detect_new_zones(symbol: str, timeframe: str, df, htf: dict) -> list[dict]:
     except Exception:
         pass
 
-    # London / NY session filter for Forex/Gold on lower timeframes (5m, 15m)
+    # Optional London / NY session filter for Forex/Gold on lower timeframes (5m, 15m)
     is_forex = symbol.upper().endswith("=X")
     if REQUIRE_FOREX_SESSION and is_forex and timeframe in ("5m", "15m"):
         if not in_forex_active_session(bar_dt):
@@ -394,7 +394,7 @@ def detect_new_zones(symbol: str, timeframe: str, df, htf: dict) -> list[dict]:
         z_high = float(highs[i - 1])
         in_premium = (not REQUIRE_PD_FILTER) or (z_low >= range_mid)
         if in_premium:
-            score = 9 + (1 if vol_spike else 0)  # Starts at 9 because FVG + clean disp + Premium all pass
+            score = 9 + (1 if vol_spike else 0)
             if qualifies_score(score):
                 checks = f"✅ Base+CleanDisp | ✅ FVG | ✅ BOS | {'✅' if vol_spike else '❌'} Vol | ✅ Premium"
                 zones.append(_build_zone(
@@ -429,7 +429,7 @@ def detect_new_zones(symbol: str, timeframe: str, df, htf: dict) -> list[dict]:
         z_high = float(max(opens[i - 1], closes[i - 1]))
         in_discount = (not REQUIRE_PD_FILTER) or (z_high <= range_mid)
         if in_discount:
-            score = 9 + (1 if vol_spike else 0)  # Starts at 9 because FVG + clean disp + Discount all pass
+            score = 9 + (1 if vol_spike else 0)
             if qualifies_score(score):
                 checks = f"✅ Base+CleanDisp | ✅ FVG | ✅ BOS | {'✅' if vol_spike else '❌'} Vol | ✅ Discount"
                 zones.append(_build_zone(
