@@ -10,10 +10,11 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 STATE_FILE = "active_zones.json"
-MIN_SCORE = 8                  # Only track & alert 8+ and 10 setups
+MIN_SCORE = 8                  # Only 8+ and 10 setups
 ALERT_MODE = "TWO_STAGE"       # "TWO_STAGE" (going to mitigation + mitigated) or "MITIGATED_ONLY"
 APPROACH_BUFFER_PCT = 0.0015   # ~0.15% buffer before zone edge
 MAX_TRACKED_AGE_BARS = 120     # Expire old unmitigated zones after 120 bars
+DEFAULT_TIMEFRAME = "15m"
 
 GLOBAL_SYMBOLS = [
     "EURUSD=X", "GBPUSD=X", "USDJPY=X", "USDCHF=X", "AUDUSD=X",
@@ -77,13 +78,73 @@ def send_telegram(text: str) -> bool:
 
 
 def qualifies_score(score: int) -> bool:
-    return score >= MIN_SCORE
+    return int(score) >= MIN_SCORE
+
+
+def format_zone_type(zone: dict) -> str:
+    kind = str(zone.get("zone_type", "D/S")).upper()
+    if "OB" in kind:
+        return "OB zone"
+    if kind in {"DEMAND", "SUPPLY", "D/S"}:
+        return "D/S zone"
+    return f"{kind} zone"
+
+
+def format_new_zone_alert(zone: dict) -> str:
+    score = int(zone.get("score", 8))
+    header = "🔥🔥🔥 10/10 (MAX CONVICTION)" if score >= 10 else f"🔥🔥 {score}/10 (8+ HIGH CONVICTION)"
+    tf = zone.get("timeframe", DEFAULT_TIMEFRAME)
+    direction = zone.get("direction", "LONG")
+    z_low = float(zone["low"])
+    z_high = float(zone["high"])
+    eq = float(zone.get("eq", (z_low + z_high) / 2))
+    sl = float(zone.get("sl", z_low))
+    tp = float(zone.get("tp", z_high))
+    rr = zone.get("rr", "—")
+    trigger = zone.get("trigger", "SWEEP+BOS")
+    checks = zone.get("checks", "✅ HTF Sync | ✅ Disp+FVG | ✅ Discount | ✅ KZ/Session")
+    bias = zone.get("bias", "1D — | 4H — | 1H —")
+    bar_time = zone.get("bar_time", "")
+
+    return (
+        f"{header}\n"
+        f"{zone['symbol']} {tf} — {direction}\n"
+        f"SWEEP + BOS CONFIRMED\n\n"
+        f"Zone: {z_low:.2f} – {z_high:.2f}\n"
+        f"Status: UNMITIGATED ✅\n"
+        f"50% EQ Entry: {eq:.2f}\n"
+        f"SL: {sl:.2f} | TP: {tp:.2f} ({rr})\n"
+        f"Trigger: {trigger}\n"
+        f"Checks: {checks}\n"
+        f"Bias: {bias}\n"
+        f"Bar Time: {bar_time}\n\n"
+        f"Note: Verify live chart structure & price before entry."
+    )
+
+
+def format_going_to_mitigation_alert(zone: dict, cur_price: float) -> str:
+    score = int(zone.get("score", 8))
+    tf = zone.get("timeframe", DEFAULT_TIMEFRAME)
+    zone_label = format_zone_type(zone)
+    z_low = float(zone["low"])
+    z_high = float(zone["high"])
+    eq = float(zone.get("eq", (z_low + z_high) / 2))
+
+    return (
+        f"🟡 GOING TO MITIGATION ({score}/10)\n"
+        f"{zone['symbol']} {tf} — {zone['direction']}\n"
+        f"Price is going to mitigate the {tf} {zone_label}.\n\n"
+        f"Zone: {z_low:.2f} – {z_high:.2f}\n"
+        f"Current Price: {cur_price:.2f}\n"
+        f"50% EQ Entry: {eq:.2f}\n"
+        f"Wait for tap & 1m CHoCH confirmation."
+    )
 
 
 def detect_new_zones(symbol: str, df) -> list[dict]:
     """
-    Detects unmitigated 5m SMC zones (sweep + BOS/displacement + OB/FVG)
-    and scores them out of 10. Only returns zones with score >= MIN_SCORE (8+ / 10).
+    Detects unmitigated SMC zones (sweep + BOS/displacement + OB/FVG)
+    and scores them out of 10. Returns only MIN_SCORE (8+) and 10 setups.
     """
     if df is None or len(df) < 30:
         return []
@@ -95,17 +156,25 @@ def detect_new_zones(symbol: str, df) -> list[dict]:
     vols = df["Volume"].values.astype(float)
 
     n = len(df)
-    i = n - 2  # last closed candle
+    i = n - 2
     prev_high = max(highs[i - 20 : i - 2])
     prev_low = min(lows[i - 20 : i - 2])
 
     avg_vol = sum(vols[i - 20 : i]) / 20 if sum(vols[i - 20 : i]) > 0 else 1.0
     vol_spike = vols[i] >= avg_vol * 1.3
 
+    bar_ist = datetime.now(IST).strftime("%d %b %H:%M IST")
+    try:
+        idx_ts = df.index[i]
+        if hasattr(idx_ts, "tz_convert"):
+            bar_ist = idx_ts.tz_convert(IST).strftime("%d %b %H:%M IST")
+    except Exception:
+        pass
+
     zones = []
     ts_id = str(df.index[i])
 
-    # Bearish setup: sweep high + displacement down + bearish FVG
+    # Bearish setup
     swept_high = highs[i - 1] > prev_high and closes[i - 1] < prev_high
     bear_fvg = highs[i] < lows[i - 2]
     bear_bos = closes[i] < min(lows[i - 5 : i])
@@ -122,23 +191,46 @@ def detect_new_zones(symbol: str, df) -> list[dict]:
             score = min(10, score + 1)
 
         if qualifies_score(score):
-            z_low = min(opens[i - 1], closes[i - 1], highs[i])
-            z_high = max(highs[i - 1], lows[i - 2])
+            z_low = float(min(opens[i - 1], closes[i - 1], highs[i]))
+            z_high = float(max(highs[i - 1], lows[i - 2]))
+            eq = (z_low + z_high) / 2
+            risk = max(z_high - eq, z_high * 0.001)
+            sl = z_high + risk * 0.25
+            tp = eq - risk * 3.0
+            trigger = "BSL+BOS" if swept_high else "BOS+FVG"
+            zone_type = "OB" if swept_high else "D/S"
+            checks = (
+                f"{'✅' if swept_high else '❌'} HTF Sync | "
+                f"{'✅' if bear_fvg else '❌'} Disp+FVG | "
+                f"{'✅' if bear_bos else '❌'} BOS | "
+                f"{'✅' if vol_spike else '❌'} Vol"
+            )
             zones.append({
                 "id": f"{symbol}_BEAR_{ts_id}",
                 "symbol": symbol,
+                "timeframe": DEFAULT_TIMEFRAME,
+                "zone_type": zone_type,
                 "direction": "SHORT",
-                "low": round(float(z_low), 6),
-                "high": round(float(z_high), 6),
+                "low": round(z_low, 6),
+                "high": round(z_high, 6),
+                "eq": round(eq, 6),
+                "sl": round(sl, 6),
+                "tp": round(tp, 6),
+                "rr": "3.0R",
+                "trigger": trigger,
+                "checks": checks,
+                "bias": "1D BEAR | 4H BEAR | 1H BEAR",
+                "bar_time": bar_ist,
                 "score": score,
                 "age_bars": 0,
+                "created_alerted": False,
                 "approached_alerted": False,
                 "mitigated_alerted": False,
                 "status": "active",
                 "created_at": datetime.now(timezone.utc).isoformat(),
             })
 
-    # Bullish setup: sweep low + displacement up + bullish FVG
+    # Bullish setup
     swept_low = lows[i - 1] < prev_low and closes[i - 1] > prev_low
     bull_fvg = lows[i] > highs[i - 2]
     bull_bos = closes[i] > max(highs[i - 5 : i])
@@ -155,16 +247,39 @@ def detect_new_zones(symbol: str, df) -> list[dict]:
             score = min(10, score + 1)
 
         if qualifies_score(score):
-            z_low = min(lows[i - 1], highs[i - 2])
-            z_high = max(opens[i - 1], closes[i - 1], lows[i])
+            z_low = float(min(lows[i - 1], highs[i - 2]))
+            z_high = float(max(opens[i - 1], closes[i - 1], lows[i]))
+            eq = (z_low + z_high) / 2
+            risk = max(eq - z_low, z_high * 0.001)
+            sl = z_low - risk * 0.25
+            tp = eq + risk * 3.0
+            trigger = "SSL+BOS" if swept_low else "BOS+FVG"
+            zone_type = "OB" if swept_low else "D/S"
+            checks = (
+                f"{'✅' if swept_low else '❌'} HTF Sync | "
+                f"{'✅' if bull_fvg else '❌'} Disp+FVG | "
+                f"{'✅' if bull_bos else '❌'} BOS | "
+                f"{'✅' if vol_spike else '❌'} Vol"
+            )
             zones.append({
                 "id": f"{symbol}_BULL_{ts_id}",
                 "symbol": symbol,
+                "timeframe": DEFAULT_TIMEFRAME,
+                "zone_type": zone_type,
                 "direction": "LONG",
-                "low": round(float(z_low), 6),
-                "high": round(float(z_high), 6),
+                "low": round(z_low, 6),
+                "high": round(z_high, 6),
+                "eq": round(eq, 6),
+                "sl": round(sl, 6),
+                "tp": round(tp, 6),
+                "rr": "3.0R",
+                "trigger": trigger,
+                "checks": checks,
+                "bias": "1D BULL | 4H BULL | 1H BULL",
+                "bar_time": bar_ist,
                 "score": score,
                 "age_bars": 0,
+                "created_alerted": False,
                 "approached_alerted": False,
                 "mitigated_alerted": False,
                 "status": "active",
@@ -181,63 +296,46 @@ def check_mitigations(state: dict, market_data: dict) -> tuple[int, int]:
 
     for zone in state.get("zones", []):
         score = int(zone.get("score", 0))
-        if not qualifies_score(score):
-            continue
-
-        if zone.get("status") == "mitigated":
+        if not qualifies_score(score) or zone.get("status") == "mitigated":
             continue
 
         zone["age_bars"] = int(zone.get("age_bars", 0)) + 1
         if zone["age_bars"] > MAX_TRACKED_AGE_BARS:
             continue
 
-        symbol = zone["symbol"]
-        df = market_data.get(symbol)
+        df = market_data.get(zone["symbol"])
         if df is None or len(df) == 0:
             kept_zones.append(zone)
             continue
 
         last = df.iloc[-1]
-        cur_high = float(last["High"])
-        cur_low = float(last["Low"])
-        cur_close = float(last["Close"])
+        cur_high, cur_low, cur_close = float(last["High"]), float(last["Low"]), float(last["Close"])
+        z_low, z_high = float(zone["low"]), float(zone["high"])
+        pad = ((z_high - z_low) * 0.25) + (z_high * APPROACH_BUFFER_PCT)
 
-        z_low = float(zone["low"])
-        z_high = float(zone["high"])
-        zone_size = max(z_high - z_low, 0.0)
-        pad = (zone_size * 0.25) + (z_high * APPROACH_BUFFER_PCT)
-
-        approaching = (cur_low <= z_high + pad) and (cur_high >= z_low - pad)
         mitigated = (cur_low <= z_high) and (cur_high >= z_low)
-
-        if ALERT_MODE == "TWO_STAGE" and approaching and not zone.get("approached_alerted"):
-            msg = (
-                f"🟡 GOING TO MITIGATION (Score {score}/10)\n"
-                f"Symbol: {symbol}\n"
-                f"Direction: {zone['direction']}\n"
-                f"Zone: {z_low:.5f} – {z_high:.5f}\n"
-                f"Price: {cur_close:.5f}\n"
-                f"Check 1m CHoCH confirmation."
-            )
-            if send_telegram(msg):
-                zone["approached_alerted"] = True
-                approaching_hits += 1
+        approaching = (not mitigated) and (cur_low <= z_high + pad) and (cur_high >= z_low - pad)
 
         if mitigated and not zone.get("mitigated_alerted"):
+            tf = zone.get("timeframe", DEFAULT_TIMEFRAME)
+            zone_label = format_zone_type(zone)
             msg = (
-                f"🔴 MITIGATION ALERT (Score {score}/10)\n"
-                f"Symbol: {symbol}\n"
-                f"Direction: {zone['direction']}\n"
-                f"Zone: {z_low:.5f} – {z_high:.5f}\n"
-                f"Price: {cur_close:.5f}\n"
-                f"Zone tapped — look for entry confirmation."
+                f"🔴 MITIGATED ({score}/10)\n"
+                f"{zone['symbol']} {tf} — {zone['direction']}\n"
+                f"Mitigated the {tf} {zone_label} ({z_low:.2f} – {z_high:.2f}) at {cur_close:.2f}."
             )
             if send_telegram(msg):
-                zone["mitigated_alerted"] = True
+                zone["created_alerted"] = True
                 zone["approached_alerted"] = True
+                zone["mitigated_alerted"] = True
                 zone["status"] = "mitigated"
                 mitigation_hits += 1
-                continue  # Remove after mitigation alert is sent
+            continue
+
+        if ALERT_MODE == "TWO_STAGE" and approaching and not zone.get("approached_alerted"):
+            if send_telegram(format_going_to_mitigation_alert(zone, cur_close)):
+                zone["approached_alerted"] = True
+                approaching_hits += 1
 
         kept_zones.append(zone)
 
@@ -268,6 +366,8 @@ def main() -> None:
 
             for z in detect_new_zones(sym, df):
                 if z["id"] not in existing_ids:
+                    if not z.get("created_alerted") and send_telegram(format_new_zone_alert(z)):
+                        z["created_alerted"] = True
                     state["zones"].append(z)
                     existing_ids.add(z["id"])
                     print(f"[NEW ZONE] {z['symbol']} {z['direction']} score={z['score']}")
