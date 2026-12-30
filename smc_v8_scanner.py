@@ -14,8 +14,22 @@ MIN_SCORE = 8                  # Only 8+ and 10 setups
 ALERT_MODE = "TWO_STAGE"       # "TWO_STAGE" or "MITIGATED_ONLY"
 APPROACH_BUFFER_PCT = 0.0015   # ~0.15% buffer before zone edge
 MAX_TRACKED_AGE_BARS = 120
-DEFAULT_TIMEFRAME = "5m"       # Matches yfinance interval="5m"
-REQUIRE_HTF_ALIGNMENT = True   # Blocks counter-trend alerts vs 1H/4H
+TIMEFRAMES = ["5m", "15m", "1h", "4h"]  # Multi-timeframe scanning
+REQUIRE_HTF_ALIGNMENT = True   # Blocks counter-trend alerts vs HTF
+
+# ---- Accuracy Filters ----
+REQUIRE_PD_FILTER = True       # Demand in Discount (<50%), Supply in Premium (>50%)
+PD_LOOKBACK = 50               # Bars used to calculate swing Premium/Discount midpoint
+REQUIRE_FVG_FOR_DS = True      # Mandatory Fair Value Gap for D/S zones
+MAX_OPPOSING_WICK_RATIO = 0.25 # Displacement candle opposing wick <= 25% of total range
+REQUIRE_FOREX_SESSION = True   # Only alert 5m/15m Forex during London or NY IST sessions
+
+# Lookback periods required by yfinance for each native interval
+TF_PERIOD_MAP = {
+    "5m": "5d",
+    "15m": "15d",
+    "1h": "2mo",  # 2 months gives plenty of bars to resample into 4h
+}
 
 # 20 Global Pairs / Instruments
 GLOBAL_SYMBOLS = [
@@ -40,6 +54,17 @@ def in_nse_window() -> bool:
         return False
     mins = now_ist.hour * 60 + now_ist.minute
     return (9 * 60 + 30) <= mins <= (11 * 60)
+
+
+def in_forex_active_session(bar_dt: datetime | None = None) -> bool:
+    """True during London (13:30-17:30 IST) or NY (18:30-22:30 IST) sessions."""
+    dt = bar_dt.astimezone(IST) if bar_dt is not None else datetime.now(IST)
+    if dt.weekday() >= 5:
+        return False
+    mins = dt.hour * 60 + dt.minute
+    london = (13 * 60 + 30) <= mins <= (17 * 60 + 30)
+    ny = (18 * 60 + 30) <= mins <= (22 * 60 + 30)
+    return london or ny
 
 
 def load_state() -> dict:
@@ -94,6 +119,20 @@ def fmt_price(symbol: str, value: float) -> str:
     return f"{value:.2f}"
 
 
+def resample_to_4h(h1_df):
+    if h1_df is None or h1_df.empty:
+        return None
+    agg_map = {
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+    }
+    if "Volume" in h1_df.columns:
+        agg_map["Volume"] = "sum"
+    return h1_df.resample("4h").agg(agg_map).dropna()
+
+
 def _bias_from_df(df, lookback: int = 20) -> str:
     if df is None or len(df) < lookback + 2:
         return "NEUTRAL"
@@ -106,7 +145,7 @@ def _bias_from_df(df, lookback: int = 20) -> str:
     return "NEUTRAL"
 
 
-def get_htf_bias(symbol: str) -> dict:
+def get_htf_bias(symbol: str, h1_df=None, h4_df=None) -> dict:
     biases = {"1D": "NEUTRAL", "4H": "NEUTRAL", "1H": "NEUTRAL"}
     try:
         d1 = yf.download(symbol, period="3mo", interval="1d", progress=False, auto_adjust=False)
@@ -115,25 +154,38 @@ def get_htf_bias(symbol: str) -> dict:
                 d1.columns = d1.columns.get_level_values(0)
             biases["1D"] = _bias_from_df(d1, 20)
 
-        h1 = yf.download(symbol, period="1mo", interval="1h", progress=False, auto_adjust=False)
+        h1 = h1_df
+        if h1 is None or h1.empty:
+            h1 = yf.download(symbol, period="2mo", interval="1h", progress=False, auto_adjust=False)
         if h1 is not None and not h1.empty:
             if hasattr(h1.columns, "levels"):
                 h1.columns = h1.columns.get_level_values(0)
             biases["1H"] = _bias_from_df(h1, 24)
-            h4 = h1.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+            h4 = h4_df if (h4_df is not None and not h4_df.empty) else resample_to_4h(h1)
             biases["4H"] = _bias_from_df(h4, 15)
     except Exception as e:
         print(f"[WARN] HTF bias failed for {symbol}: {e}")
     return biases
 
 
-def is_htf_aligned(direction: str, htf: dict) -> bool:
+def is_htf_aligned(direction: str, htf: dict, timeframe: str) -> bool:
     if not REQUIRE_HTF_ALIGNMENT:
         return True
-    if direction == "LONG":
-        return htf.get("1H") != "BEAR" and htf.get("4H") != "BEAR"
-    if direction == "SHORT":
-        return htf.get("1H") != "BULL" and htf.get("4H") != "BULL"
+    if timeframe == "4h":
+        if direction == "LONG":
+            return htf.get("1D") != "BEAR"
+        if direction == "SHORT":
+            return htf.get("1D") != "BULL"
+    elif timeframe == "1h":
+        if direction == "LONG":
+            return htf.get("4H") != "BEAR" and htf.get("1D") != "BEAR"
+        if direction == "SHORT":
+            return htf.get("4H") != "BULL" and htf.get("1D") != "BULL"
+    else:
+        if direction == "LONG":
+            return htf.get("1H") != "BEAR" and htf.get("4H") != "BEAR"
+        if direction == "SHORT":
+            return htf.get("1H") != "BULL" and htf.get("4H") != "BULL"
     return True
 
 
@@ -146,7 +198,8 @@ def format_new_zone_alert(zone: dict) -> str:
     sym = zone["symbol"]
     score = int(zone.get("score", 8))
     header = "🔥🔥🔥 10/10 (MAX CONVICTION)" if score >= 10 else f"🔥🔥 {score}/10 (8+ HIGH CONVICTION)"
-    tf = zone.get("timeframe", DEFAULT_TIMEFRAME)
+    tf = zone.get("timeframe", "5m")
+    zone_label = format_zone_type(zone)
     direction = zone.get("direction", "LONG")
     z_low, z_high = float(zone["low"]), float(zone["high"])
     eq = float(zone.get("eq", (z_low + z_high) / 2))
@@ -160,8 +213,8 @@ def format_new_zone_alert(zone: dict) -> str:
 
     return (
         f"{header}\n"
-        f"{sym} {tf} — {direction}\n"
-        f"SWEEP + BOS CONFIRMED\n\n"
+        f"{sym} {tf} — {direction} ({zone_label})\n"
+        f"{trigger} CONFIRMED\n\n"
         f"Zone: {fmt_price(sym, z_low)} – {fmt_price(sym, z_high)}\n"
         f"Status: UNMITIGATED ✅\n"
         f"50% EQ Entry: {fmt_price(sym, eq)}\n"
@@ -177,7 +230,7 @@ def format_new_zone_alert(zone: dict) -> str:
 def format_going_to_mitigation_alert(zone: dict, cur_price: float) -> str:
     sym = zone["symbol"]
     score = int(zone.get("score", 8))
-    tf = zone.get("timeframe", DEFAULT_TIMEFRAME)
+    tf = zone.get("timeframe", "5m")
     zone_label = format_zone_type(zone)
     z_low, z_high = float(zone["low"]), float(zone["high"])
     eq = float(zone.get("eq", (z_low + z_high) / 2))
@@ -189,115 +242,200 @@ def format_going_to_mitigation_alert(zone: dict, cur_price: float) -> str:
         f"Zone: {fmt_price(sym, z_low)} – {fmt_price(sym, z_high)}\n"
         f"Current Price: {fmt_price(sym, cur_price)}\n"
         f"50% EQ Entry: {fmt_price(sym, eq)}\n"
-        f"Wait for tap & 1m CHoCH confirmation."
+        f"Wait for tap & LTF CHoCH confirmation."
     )
 
 
-def detect_new_zones(symbol: str, df, htf: dict) -> list[dict]:
-    if df is None or len(df) < 30:
+def _build_zone(
+    symbol: str,
+    timeframe: str,
+    zone_type: str,
+    direction: str,
+    ts_id: str,
+    z_low: float,
+    z_high: float,
+    trigger: str,
+    checks: str,
+    bias_str: str,
+    bar_ist: str,
+    score: int,
+) -> dict:
+    eq = (z_low + z_high) / 2
+    if direction == "SHORT":
+        risk = max(z_high - eq, z_high * 0.001)
+        sl = z_high + risk * 0.25
+        tp = eq - risk * 3.0
+    else:
+        risk = max(eq - z_low, z_high * 0.001)
+        sl = z_low - risk * 0.25
+        tp = eq + risk * 3.0
+
+    return {
+        "id": f"{symbol}_{timeframe}_{zone_type}_{direction}_{ts_id}",
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "zone_type": zone_type,  # "OB" or "D/S"
+        "direction": direction,
+        "low": round(z_low, 6),
+        "high": round(z_high, 6),
+        "eq": round(eq, 6),
+        "sl": round(sl, 6),
+        "tp": round(tp, 6),
+        "rr": "3.0R",
+        "trigger": trigger,
+        "checks": checks,
+        "bias": bias_str,
+        "bar_time": bar_ist,
+        "score": score,
+        "age_bars": 0,
+        "just_created": True,
+        "created_alerted": False,
+        "approached_alerted": False,
+        "mitigated_alerted": False,
+        "status": "active",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def detect_new_zones(symbol: str, timeframe: str, df, htf: dict) -> list[dict]:
+    if df is None or len(df) < max(30, PD_LOOKBACK + 3):
         return []
 
     highs = df["High"].values.astype(float)
     lows = df["Low"].values.astype(float)
     opens = df["Open"].values.astype(float)
     closes = df["Close"].values.astype(float)
-    vols = df["Volume"].values.astype(float)
+    vols = df["Volume"].values.astype(float) if "Volume" in df.columns else [0.0] * len(df)
 
     n = len(df)
     i = n - 2
-    prev_high = max(highs[i - 20 : i - 2])
-    prev_low = min(lows[i - 20 : i - 2])
 
-    avg_vol = sum(vols[i - 20 : i]) / 20 if sum(vols[i - 20 : i]) > 0 else 1.0
-    vol_spike = vols[i] >= avg_vol * 1.3
-
+    # Parse bar timestamp in IST
+    bar_dt = None
     bar_ist = datetime.now(IST).strftime("%d %b %H:%M IST")
     try:
         idx_ts = df.index[i]
         if hasattr(idx_ts, "tz_convert"):
-            bar_ist = idx_ts.tz_convert(IST).strftime("%d %b %H:%M IST")
+            bar_dt = idx_ts.tz_convert(IST).to_pydatetime()
+            bar_ist = bar_dt.strftime("%d %b %H:%M IST")
     except Exception:
         pass
+
+    # London / NY session filter for Forex/Gold on lower timeframes (5m, 15m)
+    is_forex = symbol.upper().endswith("=X")
+    if REQUIRE_FOREX_SESSION and is_forex and timeframe in ("5m", "15m"):
+        if not in_forex_active_session(bar_dt):
+            return []
+
+    prev_high = max(highs[i - 20 : i - 2])
+    prev_low = min(lows[i - 20 : i - 2])
+
+    # Premium / Discount range midpoint
+    pd_high = max(highs[i - PD_LOOKBACK : i])
+    pd_low = min(lows[i - PD_LOOKBACK : i])
+    range_mid = (pd_high + pd_low) / 2.0
+
+    avg_vol = sum(vols[i - 20 : i]) / 20 if sum(vols[i - 20 : i]) > 0 else 1.0
+    vol_spike = vols[i] >= avg_vol * 1.3
+
+    bodies = [abs(closes[k] - opens[k]) for k in range(i - 20, i)]
+    avg_body = sum(bodies) / len(bodies) if bodies else 0.0
+    base_body = abs(closes[i - 1] - opens[i - 1])
+    base_range = max(highs[i - 1] - lows[i - 1], 1e-9)
+    imp_body = abs(closes[i] - opens[i])
+    imp_range = max(highs[i] - lows[i], 1e-9)
+
+    # Clean departure wick checks (opposing wick <= 25% of displacement candle range)
+    bear_lower_wick = min(opens[i], closes[i]) - lows[i]
+    bull_upper_wick = highs[i] - max(opens[i], closes[i])
+    clean_bear_disp = (bear_lower_wick / imp_range) <= MAX_OPPOSING_WICK_RATIO
+    clean_bull_disp = (bull_upper_wick / imp_range) <= MAX_OPPOSING_WICK_RATIO
+
+    # D/S Base + Displacement criteria
+    is_base_candle = base_body <= (base_range * 0.5)
+    is_strong_disp = (imp_body >= (avg_body * 1.5)) and (imp_body >= base_range * 1.5) if avg_body > 0 else False
 
     bias_str = f"1D {htf['1D']} | 4H {htf['4H']} | 1H {htf['1H']}"
     zones = []
     ts_id = str(df.index[i])
 
-    # Bearish setup — requires Sweep + BOS + HTF alignment
+    # Shared structural signals
     swept_high = highs[i - 1] > prev_high and closes[i - 1] < prev_high
-    bear_fvg = highs[i] < lows[i - 2]
-    bear_bos = closes[i] < min(lows[i - 5 : i])
-
-    if swept_high and bear_bos and is_htf_aligned("SHORT", htf):
-        score = 8 + (1 if bear_fvg else 0) + (1 if vol_spike else 0)
-        if qualifies_score(score):
-            z_low = float(min(opens[i - 1], closes[i - 1], highs[i]))
-            z_high = float(max(highs[i - 1], lows[i - 2]))
-            eq = (z_low + z_high) / 2
-            risk = max(z_high - eq, z_high * 0.001)
-            zones.append({
-                "id": f"{symbol}_BEAR_{ts_id}",
-                "symbol": symbol,
-                "timeframe": DEFAULT_TIMEFRAME,
-                "zone_type": "OB",
-                "direction": "SHORT",
-                "low": round(z_low, 6),
-                "high": round(z_high, 6),
-                "eq": round(eq, 6),
-                "sl": round(z_high + risk * 0.25, 6),
-                "tp": round(eq - risk * 3.0, 6),
-                "rr": "3.0R",
-                "trigger": "BSL+BOS",
-                "checks": f"✅ Sweep | {'✅' if bear_fvg else '❌'} Disp+FVG | ✅ BOS | {'✅' if vol_spike else '❌'} Vol",
-                "bias": bias_str,
-                "bar_time": bar_ist,
-                "score": score,
-                "age_bars": 0,
-                "just_created": True,
-                "created_alerted": False,
-                "approached_alerted": False,
-                "mitigated_alerted": False,
-                "status": "active",
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            })
-
-    # Bullish setup — requires Sweep + BOS + HTF alignment
     swept_low = lows[i - 1] < prev_low and closes[i - 1] > prev_low
+    bear_fvg = highs[i] < lows[i - 2]
     bull_fvg = lows[i] > highs[i - 2]
+    bear_bos = closes[i] < min(lows[i - 5 : i])
     bull_bos = closes[i] > max(highs[i - 5 : i])
 
-    if swept_low and bull_bos and is_htf_aligned("LONG", htf):
-        score = 8 + (1 if bull_fvg else 0) + (1 if vol_spike else 0)
-        if qualifies_score(score):
-            z_low = float(min(lows[i - 1], highs[i - 2]))
-            z_high = float(max(opens[i - 1], closes[i - 1], lows[i]))
-            eq = (z_low + z_high) / 2
-            risk = max(eq - z_low, z_high * 0.001)
-            zones.append({
-                "id": f"{symbol}_BULL_{ts_id}",
-                "symbol": symbol,
-                "timeframe": DEFAULT_TIMEFRAME,
-                "zone_type": "OB",
-                "direction": "LONG",
-                "low": round(z_low, 6),
-                "high": round(z_high, 6),
-                "eq": round(eq, 6),
-                "sl": round(z_low - risk * 0.25, 6),
-                "tp": round(eq + risk * 3.0, 6),
-                "rr": "3.0R",
-                "trigger": "SSL+BOS",
-                "checks": f"✅ Sweep | {'✅' if bull_fvg else '❌'} Disp+FVG | ✅ BOS | {'✅' if vol_spike else '❌'} Vol",
-                "bias": bias_str,
-                "bar_time": bar_ist,
-                "score": score,
-                "age_bars": 0,
-                "just_created": True,
-                "created_alerted": False,
-                "approached_alerted": False,
-                "mitigated_alerted": False,
-                "status": "active",
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            })
+    # 1. BEARISH OB (Sweep + BOS)
+    if swept_high and bear_bos and is_htf_aligned("SHORT", htf, timeframe):
+        z_low = float(min(opens[i - 1], closes[i - 1], highs[i]))
+        z_high = float(max(highs[i - 1], lows[i - 2]))
+        in_premium = (not REQUIRE_PD_FILTER) or (z_low >= range_mid)
+        if in_premium:
+            score = 8 + (1 if bear_fvg else 0) + (1 if vol_spike else 0)
+            if qualifies_score(score):
+                checks = f"✅ Sweep | {'✅' if bear_fvg else '❌'} Disp+FVG | ✅ BOS | {'✅' if vol_spike else '❌'} Vol | ✅ Premium"
+                zones.append(_build_zone(
+                    symbol, timeframe, "OB", "SHORT", ts_id, z_low, z_high,
+                    "BSL+BOS", checks, bias_str, bar_ist, score
+                ))
+    # 2. BEARISH SUPPLY ZONE (Base + Clean Strong Displacement + Mandatory FVG + BOS + Premium)
+    elif (
+        is_base_candle
+        and is_strong_disp
+        and clean_bear_disp
+        and (closes[i] < opens[i])
+        and bear_bos
+        and ((not REQUIRE_FVG_FOR_DS) or bear_fvg)
+        and is_htf_aligned("SHORT", htf, timeframe)
+    ):
+        z_low = float(min(opens[i - 1], closes[i - 1]))
+        z_high = float(highs[i - 1])
+        in_premium = (not REQUIRE_PD_FILTER) or (z_low >= range_mid)
+        if in_premium:
+            score = 9 + (1 if vol_spike else 0)  # Starts at 9 because FVG + clean disp + Premium all pass
+            if qualifies_score(score):
+                checks = f"✅ Base+CleanDisp | ✅ FVG | ✅ BOS | {'✅' if vol_spike else '❌'} Vol | ✅ Premium"
+                zones.append(_build_zone(
+                    symbol, timeframe, "D/S", "SHORT", ts_id, z_low, z_high,
+                    "SUPPLY BASE+DISP", checks, bias_str, bar_ist, score
+                ))
+
+    # 3. BULLISH OB (Sweep + BOS)
+    if swept_low and bull_bos and is_htf_aligned("LONG", htf, timeframe):
+        z_low = float(min(lows[i - 1], highs[i - 2]))
+        z_high = float(max(opens[i - 1], closes[i - 1], lows[i]))
+        in_discount = (not REQUIRE_PD_FILTER) or (z_high <= range_mid)
+        if in_discount:
+            score = 8 + (1 if bull_fvg else 0) + (1 if vol_spike else 0)
+            if qualifies_score(score):
+                checks = f"✅ Sweep | {'✅' if bull_fvg else '❌'} Disp+FVG | ✅ BOS | {'✅' if vol_spike else '❌'} Vol | ✅ Discount"
+                zones.append(_build_zone(
+                    symbol, timeframe, "OB", "LONG", ts_id, z_low, z_high,
+                    "SSL+BOS", checks, bias_str, bar_ist, score
+                ))
+    # 4. BULLISH DEMAND ZONE (Base + Clean Strong Displacement + Mandatory FVG + BOS + Discount)
+    elif (
+        is_base_candle
+        and is_strong_disp
+        and clean_bull_disp
+        and (closes[i] > opens[i])
+        and bull_bos
+        and ((not REQUIRE_FVG_FOR_DS) or bull_fvg)
+        and is_htf_aligned("LONG", htf, timeframe)
+    ):
+        z_low = float(lows[i - 1])
+        z_high = float(max(opens[i - 1], closes[i - 1]))
+        in_discount = (not REQUIRE_PD_FILTER) or (z_high <= range_mid)
+        if in_discount:
+            score = 9 + (1 if vol_spike else 0)  # Starts at 9 because FVG + clean disp + Discount all pass
+            if qualifies_score(score):
+                checks = f"✅ Base+CleanDisp | ✅ FVG | ✅ BOS | {'✅' if vol_spike else '❌'} Vol | ✅ Discount"
+                zones.append(_build_zone(
+                    symbol, timeframe, "D/S", "LONG", ts_id, z_low, z_high,
+                    "DEMAND BASE+DISP", checks, bias_str, bar_ist, score
+                ))
 
     return zones
 
@@ -321,7 +459,8 @@ def check_mitigations(state: dict, market_data: dict) -> tuple[int, int]:
             continue
 
         sym = zone["symbol"]
-        df = market_data.get(sym)
+        tf = zone.get("timeframe", "5m")
+        df = market_data.get((sym, tf))
         if df is None or len(df) == 0:
             kept_zones.append(zone)
             continue
@@ -335,7 +474,6 @@ def check_mitigations(state: dict, market_data: dict) -> tuple[int, int]:
         approaching = (not mitigated) and (cur_low <= z_high + pad) and (cur_high >= z_low - pad)
 
         if mitigated and not zone.get("mitigated_alerted"):
-            tf = zone.get("timeframe", DEFAULT_TIMEFRAME)
             zone_label = format_zone_type(zone)
             msg = (
                 f"🔴 MITIGATED ({score}/10)\n"
@@ -378,26 +516,46 @@ def main() -> None:
 
     for idx, sym in enumerate(symbols, start=1):
         try:
-            df = yf.download(sym, period="5d", interval="5m", progress=False, auto_adjust=False)
-            if df is None or df.empty:
-                print(f"[SCAN] {idx}/{len(symbols)} {sym} -> NO DATA")
-                continue
-            if hasattr(df.columns, "levels"):
-                df.columns = df.columns.get_level_values(0)
-            market_data[sym] = df
-            scanned_ok += 1
-            last_close = float(df["Close"].iloc[-1])
-            print(f"[SCAN] {idx}/{len(symbols)} {sym} -> OK (close={fmt_price(sym, last_close)})")
+            for tf in ("5m", "15m", "1h"):
+                if tf not in TIMEFRAMES and not (tf == "1h" and "4h" in TIMEFRAMES):
+                    continue
+                period = TF_PERIOD_MAP.get(tf, "5d")
+                df = yf.download(sym, period=period, interval=tf, progress=False, auto_adjust=False)
+                if df is None or df.empty:
+                    print(f"[SCAN] {idx}/{len(symbols)} {sym} ({tf}) -> NO DATA")
+                    continue
+                if hasattr(df.columns, "levels"):
+                    df.columns = df.columns.get_level_values(0)
+                market_data[(sym, tf)] = df
+                scanned_ok += 1
 
-            htf = get_htf_bias(sym)
-            for z in detect_new_zones(sym, df, htf):
-                if z["id"] not in existing_ids:
-                    z["just_created"] = True
-                    if not z.get("created_alerted") and send_telegram(format_new_zone_alert(z)):
-                        z["created_alerted"] = True
-                    state["zones"].append(z)
-                    existing_ids.add(z["id"])
-                    print(f"[NEW ZONE] {z['symbol']} {z['direction']} score={z['score']}")
+            if "4h" in TIMEFRAMES:
+                h4_df = resample_to_4h(market_data.get((sym, "1h")))
+                if h4_df is not None and not h4_df.empty:
+                    market_data[(sym, "4h")] = h4_df
+                    scanned_ok += 1
+                else:
+                    print(f"[SCAN] {idx}/{len(symbols)} {sym} (4h) -> NO DATA")
+
+            htf = get_htf_bias(
+                sym,
+                h1_df=market_data.get((sym, "1h")),
+                h4_df=market_data.get((sym, "4h")),
+            )
+            print(f"[SCAN] {idx}/{len(symbols)} {sym} -> OK (Bias: 1D {htf['1D']} | 4H {htf['4H']} | 1H {htf['1H']})")
+
+            for tf in TIMEFRAMES:
+                df = market_data.get((sym, tf))
+                if df is None:
+                    continue
+                for z in detect_new_zones(sym, tf, df, htf):
+                    if z["id"] not in existing_ids:
+                        z["just_created"] = True
+                        if not z.get("created_alerted") and send_telegram(format_new_zone_alert(z)):
+                            z["created_alerted"] = True
+                        state["zones"].append(z)
+                        existing_ids.add(z["id"])
+                        print(f"[NEW {z['zone_type']}] {z['symbol']} {tf} {z['direction']} score={z['score']}")
         except Exception as e:
             print(f"[SCAN] {idx}/{len(symbols)} {sym} -> ERR ({e})")
 
@@ -405,7 +563,7 @@ def main() -> None:
     save_state(state)
 
     print(
-        f"[DONE] scanned={scanned_ok}/{len(symbols)} nse_active={nse_active} "
+        f"[DONE] scans_ok={scanned_ok} nse_active={nse_active} "
         f"tracked_8_plus_zones={len(state['zones'])} "
         f"approaching_hits={approaching_hits} mitigation_hits={mitigation_hits}"
     )
